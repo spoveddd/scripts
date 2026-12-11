@@ -1,5 +1,5 @@
 #!/bin/bash
-# Site Copy Script v5.0 — FastPanel / Hestia / ispmanager
+# Site Copy Script v5.1 — FastPanel / Hestia / ispmanager
 # Автор: Vladislav Pavlovich | Telegram: @sysadminctl
 # Standalone: the Python helper is embedded below; CMS PHP is never evaluated to read credentials.
 set -Eeuo pipefail
@@ -15,15 +15,73 @@ CREATED_SITE_ID='' TARGET_PATH='' STAGE='' BACKUP_DIR='' STORAGE_PATH=''
 ACTUAL_DB='' ACTUAL_USER='' DB_NAME='' DB_USER='' DB_PASS='' OWNER=''
 DNS_OK=false DNS_SKIP=false DNS_RESOLVED_IP='' SSL_STATUS=skipped
 DB_SERVER='' PHP_BIN='' WP_CLI='' DB_OWNER=''
+MYSQL_BIN=mysql MYSQLDUMP_BIN=mysqldump
+STEP=0
+BOLD='' RESET='' BLUE='' CYAN='' GREEN='' YELLOW='' RED=''
 
-log_info() { printf ' · %s\n' "$*" >&2; [[ -z "$LOG_FILE" ]] || printf '[INFO] %s\n' "$*" >>"$LOG_FILE"; }
-log_warning() { printf ' ⚠ %s\n' "$*" >&2; [[ -z "$LOG_FILE" ]] || printf '[WARN] %s\n' "$*" >>"$LOG_FILE"; }
-log_error() { printf ' ✗ %s\n' "$*" >&2; [[ -z "$LOG_FILE" ]] || printf '[ERROR] %s\n' "$*" >>"$LOG_FILE"; }
+setup_ui() {
+    if [[ -t 2 && "${TERM:-dumb}" != dumb && -z "${NO_COLOR:-}" ]]; then
+        BOLD=$'\033[1m'; RESET=$'\033[0m'; BLUE=$'\033[34m'; CYAN=$'\033[36m'
+        GREEN=$'\033[32m'; YELLOW=$'\033[33m'; RED=$'\033[31m'
+    fi
+}
+
+_log() {
+    local level="$1" icon="$2" color="$3" message="$4"
+    printf '%s%s%s %s\n' "$color" "$icon" "$RESET" "$message" >&2
+    [[ -z "$LOG_FILE" ]] || printf '[%s] [%-5s] %s\n' "$(date '+%H:%M:%S')" "$level" "$message" >>"$LOG_FILE"
+}
+log_info() { _log INFO ' ·' "$BLUE" "$*"; }
+log_success() { _log OK ' ✓' "$GREEN" "$*"; }
+log_warning() { _log WARN ' ⚠' "$YELLOW" "$*"; }
+log_error() { _log ERROR ' ✗' "$RED" "$*"; }
+log_step() {
+    STEP=$((STEP + 1))
+    printf '\n%s%s━━ [%s] %s%s\n' "$BOLD" "$CYAN" "$STEP" "$*" "$RESET" >&2
+    [[ -z "$LOG_FILE" ]] || printf '\n[%s] [STEP %s] %s\n' "$(date '+%H:%M:%S')" "$STEP" "$*" >>"$LOG_FILE"
+}
+show_header() {
+    printf '\n%s%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n' "$BOLD" "$GREEN" "$RESET" >&2
+    printf '  %scopy_site.sh v5.1%s — копирование сайтов\n' "$BOLD" "$RESET" >&2
+    printf '  %sFastPanel · ISPManager · Hestia%s\n' "$CYAN" "$RESET" >&2
+    printf '  Vladislav Pavlovich · @sysadminctl\n' >&2
+    printf '%s%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n\n' "$BOLD" "$GREEN" "$RESET" >&2
+    log_info "Лог: $LOG_FILE"
+    if $DRY_RUN; then log_warning 'DRY-RUN: только проверки и план, без изменения сайта и БД'; fi
+}
+summary_row() {
+    local label="$1" value="$2" color="${3:-}"
+    printf '  %s%s:%s %s%s%s\n' "$BOLD" "$label" "$RESET" "$color" "$value" "$RESET" >&2
+}
+show_summary() {
+    printf '\n%s%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n' "$BOLD" "$GREEN" "$RESET" >&2
+    printf '  %s%s✓ Копирование завершено успешно%s\n' "$BOLD" "$GREEN" "$RESET" >&2
+    printf '%s%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n\n' "$BOLD" "$GREEN" "$RESET" >&2
+    summary_row 'Сайт' "https://$TARGET" "$CYAN"
+    summary_row 'Панель / CMS' "$CONTROL_PANEL / $CMS"
+    summary_row 'Директория' "$TARGET_PATH"
+    summary_row 'Владелец' "$OWNER"
+    if [[ -n "$ACTUAL_DB" ]]; then
+        printf '\n' >&2
+        summary_row 'База данных' "$ACTUAL_DB"
+        summary_row 'Пользователь БД' "$ACTUAL_USER"
+        summary_row 'Пароль БД' "$DB_PASS" "$YELLOW"
+    fi
+    if $USER_CREATED; then
+        printf '\n' >&2
+        summary_row 'Новый пользователь FastPanel' "$OWNER"
+        summary_row 'Пароль пользователя' "$USER_PASS" "$YELLOW"
+    fi
+    printf '\n' >&2
+    summary_row 'Резервная копия файлов' "$BACKUP_DIR"
+    if ! $SITE_CREATED && [[ -n "$ACTUAL_DB" ]]; then log_info 'Прежняя БД назначения сохранена'; fi
+    summary_row 'Лог' "$LOG_FILE"
+}
 die() { log_error "$*"; exit 1; }
 
 usage() {
     cat <<'HELP'
-copy_site.sh v5.0 [OPTIONS] [SOURCE TARGET]
+copy_site.sh v5.1 [OPTIONS] [SOURCE TARGET]
   --dry-run          Только проверки и план; без изменения сайта, БД и пакетов
   --force            Без подтверждения замены существующего сайта
   --no-ssl           Не запрашивать сертификат
@@ -95,6 +153,19 @@ require_tools() {
 
 require_root() { [[ $EUID == 0 ]] || die 'Запустите от root'; }
 
+select_db_clients() {
+    if command -v mariadb >/dev/null; then MYSQL_BIN=mariadb
+    elif command -v mysql >/dev/null; then MYSQL_BIN=mysql
+    else die 'Не найден клиент БД: mariadb или mysql'; fi
+    if command -v mariadb-dump >/dev/null; then MYSQLDUMP_BIN=mariadb-dump
+    elif command -v mysqldump >/dev/null; then MYSQLDUMP_BIN=mysqldump
+    else die 'Не найдена утилита дампа: mariadb-dump или mysqldump'; fi
+}
+
+# Keep query results clean, and retain every real client diagnostic in the log.
+db_query() { "$MYSQL_BIN" "$@" 2>>"$LOG_FILE"; }
+db_dump() { "$MYSQLDUMP_BIN" "$@" 2>>"$LOG_FILE"; }
+
 init_runtime() {
     RUN_DIR=$(mktemp -d "${TMPDIR:-/var/tmp}/copy_site.XXXXXXXX")
     trap finish EXIT
@@ -137,7 +208,10 @@ check_dns() {
     for host in "$TARGET" "www.$TARGET"; do
         if ! dig +short +timeout=3 +tries=1 A "$host" @8.8.8.8 >"$RUN_DIR/dns" 2>>"$LOG_FILE"; then return 0; fi
         DNS_RESOLVED_IP=$(tr '\n' ' ' <"$RUN_DIR/dns")
-        if ! helper dns "$TARGET_IP" "$RUN_DIR/dns" 2>>"$LOG_FILE"; then return 0; fi
+        if ! helper dns "$TARGET_IP" "$RUN_DIR/dns" 2>/dev/null; then
+            log_info "DNS: $host → ${DNS_RESOLVED_IP:-нет A-записи}; SSL будет пропущен"
+            return 0
+        fi
         # A conflicting AAAA record can break ACME even when A is correct.
         if ! dig +short +timeout=3 +tries=1 AAAA "$host" @8.8.8.8 >"$RUN_DIR/dns6" 2>>"$LOG_FILE"; then return 0; fi
         if grep -q ':' "$RUN_DIR/dns6"; then
@@ -174,13 +248,13 @@ detect_cms() {
 
 db_exists() {
     local count
-    count=$(mysql -Nse "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='$1';") || return 2
+    count=$(db_query -Nse "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='$1';") || return 2
     [[ "$count" != 0 ]]
 }
 
 db_user_exists() {
     local count
-    count=$(mysql -Nse "SELECT COUNT(*) FROM mysql.user WHERE User='$1';") || return 2
+    count=$(db_query -Nse "SELECT COUNT(*) FROM mysql.user WHERE User='$1';") || return 2
     [[ "$count" != 0 ]]
 }
 
@@ -200,7 +274,7 @@ validate_db_identifiers() {
 
 choose_db_names() {
     local base suffix max=15 prefix='' answer inp rc
-    ENGINE_USER_MAX=$(mysql -Nse "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns WHERE table_schema='mysql' AND table_name='user' AND column_name='User';")
+    ENGINE_USER_MAX=$(db_query -Nse "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns WHERE table_schema='mysql' AND table_name='user' AND column_name='User';")
     [[ "$ENGINE_USER_MAX" =~ ^[0-9]+$ ]] || die 'Не удалось определить длину имени пользователя MySQL'
     case "$CONTROL_PANEL" in
         hestia) prefix="${OWNER}_"; max=$((32 - ${#prefix}));;
@@ -236,6 +310,7 @@ choose_db_names() {
 
 prepare_wp_cli() {
     local candidate=''
+    log_info "Подготавливаю wp-cli для PHP: $PHP_BIN"
     if command -v wp >/dev/null; then candidate=$(command -v wp); fi
     if [[ -n "$candidate" ]] && "$PHP_BIN" "$candidate" --info >"$RUN_DIR/wp-info" 2>&1 && grep -q 'WP-CLI version' "$RUN_DIR/wp-info"; then
         WP_CLI="$candidate"
@@ -250,6 +325,7 @@ prepare_wp_cli() {
     # Only the PHAR is readable. JSON credentials, dumps and logs remain mode 600.
     chmod 711 "$RUN_DIR"
     command -v runuser >/dev/null || die 'Нужен runuser для wp-cli от владельца сайта'
+    log_success "wp-cli готов; запуск от владельца $OWNER через $PHP_BIN"
 }
 
 run_wp() {
@@ -258,9 +334,9 @@ run_wp() {
 
 verify_new_credentials() {
     local actual expected
-    mysql --defaults-file="$RUN_DIR/target.cnf" "$ACTUAL_DB" -Nse 'SELECT 1' >"$RUN_DIR/db-probe" 2>>"$LOG_FILE"
-    expected=$(mysql -Nse "SELECT CONCAT(@@hostname,':',@@port,':',@@datadir);")
-    actual=$(mysql --defaults-file="$RUN_DIR/target.cnf" -Nse "SELECT CONCAT(@@hostname,':',@@port,':',@@datadir);")
+    db_query --defaults-file="$RUN_DIR/target.cnf" "$ACTUAL_DB" -Nse 'SELECT 1' >"$RUN_DIR/db-probe" 2>>"$LOG_FILE"
+    expected=$(db_query -Nse "SELECT CONCAT(@@hostname,':',@@port,':',@@datadir);")
+    actual=$(db_query --defaults-file="$RUN_DIR/target.cnf" -Nse "SELECT CONCAT(@@hostname,':',@@port,':',@@datadir);")
     [[ "$actual" == "$expected" ]] || die 'Панель создала БД на другом MySQL-сервере; локальный импорт запрещён'
 }
 
@@ -270,12 +346,12 @@ create_dump() {
     source_host=$(field "$RUN_DIR/source-db.json" host)
     helper defaults "$RUN_DIR/source-db.json" "$RUN_DIR/source.cnf"
     local args=("--defaults-file=$RUN_DIR/source.cnf")
-    source_fingerprint=$(mysql "${args[@]}" -Nse "SELECT CONCAT(@@hostname,':',@@port,':',@@datadir);")
-    local_fingerprint=$(mysql -Nse "SELECT CONCAT(@@hostname,':',@@port,':',@@datadir);")
+    source_fingerprint=$(db_query "${args[@]}" -Nse "SELECT CONCAT(@@hostname,':',@@port,':',@@datadir);")
+    local_fingerprint=$(db_query -Nse "SELECT CONCAT(@@hostname,':',@@port,':',@@datadir);")
     # For a local source, panel/root credentials allow dumping routines and events.
     # A remote source always uses its own host/port/socket and credentials.
     if [[ "$source_fingerprint" == "$local_fingerprint" && "$source_host" =~ ^(localhost|127\.0\.0\.1)(:.*)?$ ]]; then args=(); fi
-    mysqldump "${args[@]}" --single-transaction --routines --triggers --events --hex-blob -- "$source_db" >"$RUN_DIR/database.sql" 2>>"$LOG_FILE"
+    db_dump "${args[@]}" --single-transaction --routines --triggers --events --hex-blob -- "$source_db" >"$RUN_DIR/database.sql" 2>>"$LOG_FILE"
     [[ -s "$RUN_DIR/database.sql" ]] || die 'Пустой дамп'
     helper sanitize "$RUN_DIR/database.sql" "$source_db" "$ACTUAL_DB"
 }
@@ -393,12 +469,15 @@ next_steps() {
 }
 
 main() {
+    setup_ui
     parse_args "$@"
     require_root
     require_tools
     init_runtime
+    show_header
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    log_step 'Инициализация'
     if [[ -z "$SOURCE" ]]; then read_input SOURCE 'Исходный домен: '; read_input TARGET 'Новый домен: '; fi
     SOURCE=$(normalize_domain "$SOURCE"); TARGET=$(normalize_domain "$TARGET")
     [[ "$SOURCE" != "$TARGET" ]] || die 'Источник и назначение совпадают'
@@ -406,13 +485,17 @@ main() {
     lock_run
     detect_control_panel
     check_panel_compatibility
+    log_success "Панель: $CONTROL_PANEL; необходимые CLI-команды доступны"
+    log_step 'Анализ исходного сайта и назначения'
     lookup_site "$SOURCE" >"$RUN_DIR/source-site.json" || die 'Не удалось однозначно получить исходный сайт из панели'
     SOURCE_PATH=$(canonical "$(field "$RUN_DIR/source-site.json" path)")
+    log_info "Исходный сайт: $SOURCE → $SOURCE_PATH"
     local source_owner target_exists=false rc answer inp
     source_owner=$(field "$RUN_DIR/source-site.json" owner)
     validate_owner "$source_owner"
     if lookup_site "$TARGET" >"$RUN_DIR/target-site.json"; then
         target_exists=true
+        log_info "Сайт $TARGET уже существует; перед заменой будет сохранена резервная копия"
         [[ "$(field "$RUN_DIR/target-site.json" name)" == "$TARGET" ]] || die 'Назначение является алиасом другого сайта'
         TARGET_PATH=$(canonical "$(field "$RUN_DIR/target-site.json" path)")
         OWNER=$(field "$RUN_DIR/target-site.json" owner)
@@ -438,44 +521,57 @@ main() {
         [[ "$CONTROL_PANEL" == fastpanel && "$target_exists" == false ]] || die 'Владелец сайта должен существовать в панели'
     fi
     if $target_exists; then check_target_home; fi
+    log_info "Назначение: $TARGET_PATH; владелец: $OWNER"
     TARGET_IP=$(field "$RUN_DIR/source-site.json" ip)
     python3 - "$TARGET_IP" <<'PY'
 import ipaddress,sys
 if ipaddress.ip_address(sys.argv[1]).version != 4: sys.exit('Нужен IPv4 сайта')
 PY
+    log_step 'Проверка DNS и параметров CMS'
+    log_info "Проверяю DNS: $TARGET и www.$TARGET → $TARGET_IP"
     check_dns
+    if $DNS_OK; then log_success 'DNS подтверждён: домен и www направлены на сервер'
+    elif $DNS_SKIP; then log_info 'Локальный/тестовый домен: выпуск SSL пропущен'
+    else log_info 'DNS не подтверждён: сертификат запрашиваться не будет'; fi
     CMS=$(detect_cms "$SOURCE_PATH")
+    log_success "CMS: $CMS"
     SOURCE_STORAGE=''
     if [[ "$CMS" != other ]]; then
-        command -v mysql >/dev/null && command -v mysqldump >/dev/null || die 'Для CMS нужны mysql и mysqldump'
+        select_db_clients
+        log_info "Клиенты БД: $MYSQL_BIN / $MYSQLDUMP_BIN"
         helper read "$CMS" "$SOURCE_PATH" >"$RUN_DIR/source-db.json"
         helper defaults "$RUN_DIR/source-db.json" "$RUN_DIR/source.cnf"
         local source_db
         source_db=$(field "$RUN_DIR/source-db.json" db)
-        SOURCE_DB_BYTES=$(mysql --defaults-file="$RUN_DIR/source.cnf" -Nse "SELECT COALESCE(SUM(data_length + index_length),0) FROM information_schema.tables WHERE table_schema='$source_db';")
+        log_info "Исходная БД: $source_db; хост: $(field "$RUN_DIR/source-db.json" host)"
+        SOURCE_DB_BYTES=$(db_query --defaults-file="$RUN_DIR/source.cnf" -Nse "SELECT COALESCE(SUM(data_length + index_length),0) FROM information_schema.tables WHERE table_schema='$source_db';")
         [[ "$SOURCE_DB_BYTES" =~ ^[0-9]+$ ]] || die 'Не удалось прочитать размер/проверить подключение к исходной БД'
         SOURCE_STORAGE=$(field "$RUN_DIR/source-db.json" storage)
         if [[ -n "$SOURCE_STORAGE" ]]; then
             [[ -d "$SOURCE_STORAGE" ]] || die 'Нет OpenCart storage'
             helper paths "$SOURCE_STORAGE" "$TARGET_PATH"
         fi
-        mysql -Nse 'SELECT 1;' >>"$LOG_FILE" 2>&1 || die 'Нет административного подключения к локальному MySQL'
+        db_query -Nse 'SELECT 1;' >/dev/null || die 'Нет административного подключения к локальному MySQL'
+        log_success 'Подключения к исходной БД и локальному серверу проверены'
         select_db_server
         choose_db_names
+        log_info "Новая БД: $ACTUAL_DB; пользователь: $ACTUAL_USER; пароль сгенерирован"
         if [[ "$CMS" == wordpress ]]; then
             PHP_BIN=$(find_php "${FORCED_PHP:-$(field "$RUN_DIR/source-site.json" php)}")
+            log_info "PHP для wp-cli: $PHP_BIN"
         fi
     else
         log_warning 'CMS не определена: копируются только файлы, конфигурация приложения и БД не переносятся'
         if ! $FORCE && ! $DRY_RUN; then read_input answer 'Продолжить копирование только файлов? [y/N]: '; [[ "${answer,,}" == y ]] || die 'Отменено'; fi
     fi
-    log_info "Панель: $CONTROL_PANEL; $SOURCE_PATH → $TARGET_PATH; владелец: $OWNER; CMS: $CMS"
     if $DRY_RUN; then
         log_info '[DRY-RUN] Создание/замена сайта, уникальная БД, подготовка файлов и проверка CMS; без выполнения'
         next_steps
         return 0
     fi
+    log_step 'Подготовка сайта в панели'
     if ! $target_exists; then
+        log_info "Создаю сайт $TARGET (владелец: $OWNER)"
         create_panel_site
         SITE_CREATED=true
         # Preserve a known ID even if the subsequent metadata refresh fails.
@@ -492,43 +588,66 @@ PY
         [[ -d "$TARGET_PATH" ]] || die 'Панель не создала document root'
         [[ "$(field "$RUN_DIR/target-site.json" owner)" == "$OWNER" ]] || die 'Неожиданный владелец созданного сайта'
         safe_paths "$SOURCE_PATH" "$TARGET_PATH"
+        log_success "Сайт создан: $TARGET_PATH"
+    else
+        log_success "Использую существующий сайт $TARGET; прежняя БД не изменяется"
     fi
     OWNER_GROUP=$(id -gn "$OWNER")
     check_target_home
     check_space
+    log_success 'Свободного места достаточно для копии, дампа и восстановления'
     if [[ "$CMS" == wordpress ]]; then prepare_wp_cli; fi
+    log_step 'Копирование файлов'
+    log_info "$SOURCE_PATH → подготовленная копия для $TARGET"
     prepare_files
+    log_success 'Файлы подготовлены; права и внутренние ссылки обработаны'
     if [[ "$CMS" != other ]]; then
+        log_step 'Копирование базы данных'
+        log_info "Создаю дамп исходной БД $source_db"
         create_dump
+        log_success 'Дамп создан; старые DEFINER в SQL-определениях удалены'
+        log_info "Создаю БД $ACTUAL_DB и пользователя $ACTUAL_USER через $CONTROL_PANEL"
         if create_panel_db; then DB_CREATED=true
         else
-            if mysql --defaults-file="$RUN_DIR/target.cnf" "$ACTUAL_DB" -Nse 'SELECT 1' >/dev/null 2>&1; then DB_CREATED=true; fi
+            if db_query --defaults-file="$RUN_DIR/target.cnf" "$ACTUAL_DB" -Nse 'SELECT 1' >/dev/null 2>&1; then DB_CREATED=true; fi
             die 'Ошибка создания новой БД через панель'
         fi
         verify_new_credentials
+        log_success 'Новая БД создана; пароль, доступ пользователя и сервер подключения проверены'
+        log_info "Импортирую дамп в $ACTUAL_DB"
         # Import as the NEW database user. Definers become that user, not root/source.
-        mysql --defaults-file="$RUN_DIR/target.cnf" "$ACTUAL_DB" <"$RUN_DIR/database.sql" 2>>"$LOG_FILE"
+        db_query --defaults-file="$RUN_DIR/target.cnf" "$ACTUAL_DB" <"$RUN_DIR/database.sql" 2>>"$LOG_FILE"
+        log_success 'Импорт БД завершён'
+        log_step 'Обновление конфигурации CMS'
         local config_root="$TARGET_PATH"
         [[ "$CMS" != wordpress ]] || config_root=$STAGE
         helper rewrite "$RUN_DIR/source-db.json" "$STAGE" "$config_root" "$RUN_DIR/target-db.json" "$TARGET" "$STORAGE_PATH"
+        if [[ "$CMS" != wordpress ]]; then
+            log_success "Конфиг $CMS обновлён и проверен: новая БД, пользователь, пароль и host"
+        fi
         # New config and database have been verified before wp-cli is permitted to run.
         if [[ "$CMS" == wordpress ]]; then
             [[ "$(helper read wordpress "$STAGE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["db"])')" == "$ACTUAL_DB" ]] || die 'WordPress указывает не на новую БД'
-            run_wp search-replace "$SOURCE" "$TARGET" --all-tables-with-prefix --skip-columns=guid --precise
-            run_wp search-replace "http://$TARGET" "https://$TARGET" --all-tables-with-prefix --skip-columns=guid --precise
+            log_success 'wp-config.php обновлён и проверен: новая БД, пользователь, пароль и host'
+            log_info "wp-cli: заменяю $SOURCE → $TARGET с учётом сериализации"
+            run_wp search-replace "$SOURCE" "$TARGET" --all-tables-with-prefix --skip-columns=guid --precise --report-changed-only
+            log_success "wp-cli: домен $SOURCE заменён на $TARGET"
+            run_wp search-replace "http://$TARGET" "https://$TARGET" --all-tables-with-prefix --skip-columns=guid --precise --report-changed-only
+            log_success 'wp-cli: URL нового домена переведены на HTTPS'
             helper rewrite "$RUN_DIR/source-db.json" "$STAGE" "$TARGET_PATH" "$RUN_DIR/target-db.json" "$TARGET" "$STORAGE_PATH"
         fi
     fi
     # Rebase internal symlinks to the final document root after stage-only operations.
     helper symlinks "$STAGE" "$STAGE" "$TARGET_PATH" "$STORAGE_PATH" "$STORAGE_PATH"
     chown -hR "$OWNER:$OWNER_GROUP" "$STAGE"
+    log_step 'Сохранение старых файлов и запуск копии'
+    log_info 'Сохраняю файлы назначения вне document root и применяю подготовленную копию'
     commit_files
+    log_success "Файлы сайта заменены; резервная копия: $BACKUP_DIR"
     # Certificate failure never pretends that the completed file/database copy failed.
+    log_step 'SSL и итоговый отчёт'
     request_ssl
-    printf '\nКопирование завершено: https://%s\nПуть: %s\nВладелец: %s\n' "$TARGET" "$TARGET_PATH" "$OWNER"
-    if [[ -n "$ACTUAL_DB" ]]; then printf 'БД: %s\nПользователь БД: %s\nПароль: %s\n' "$ACTUAL_DB" "$ACTUAL_USER" "$DB_PASS"; fi
-    if $USER_CREATED; then printf 'Новый пользователь FastPanel: %s\nПароль пользователя: %s\n' "$OWNER" "$USER_PASS"; fi
-    printf 'Старые файлы: %s\nПрежняя БД сохранена.\nЛог: %s\n' "$BACKUP_DIR" "$LOG_FILE"
+    show_summary
     next_steps
 }
 
@@ -548,7 +667,10 @@ check_panel_compatibility() {
         fastpanel)
             for cmd in 'sites list' 'sites create' 'sites delete' 'users create' 'databases create' 'databases servers list'; do
                 # shellcheck disable=SC2086
-                mogwai $cmd --help >>"$LOG_FILE" 2>&1 || die "Нет CLI FastPanel: $cmd"
+                mogwai $cmd --help >"$RUN_DIR/panel-cli-help" 2>&1 || {
+                    cat "$RUN_DIR/panel-cli-help" >>"$LOG_FILE"
+                    die "Нет CLI FastPanel: $cmd"
+                }
             done
             ;;
         hestia)
@@ -632,11 +754,13 @@ create_panel_site() {
     case "$CONTROL_PANEL" in
         fastpanel)
             if ! id "$OWNER" >/dev/null 2>&1; then
+                log_info "Создаю пользователя FastPanel $OWNER"
                 USER_PASS=$(random_hex)
                 mogwai users create "--username=$OWNER" "--password=$USER_PASS" >>"$LOG_FILE" 2>&1 || return 1
                 USER_CREATED=true
+                log_success "Пользователь $OWNER создан; пароль будет в итоговом отчёте"
             fi
-            local args=(sites create "--server-name=$TARGET" "--owner=$OWNER" "--ip=$TARGET_IP")
+            local args=(sites create "--server-name=$TARGET" "--owner=$OWNER" "--ip=$TARGET_IP" "--alias=www.$TARGET")
             mode=$(helper field "$RUN_DIR/source-site.json" handler)
             ver=$(helper field "$RUN_DIR/source-site.json" php)
             case "$mode" in cgi|fcgi|php_fpm|mpm_itk) ;; *) die "Неподдерживаемый PHP handler FastPanel: $mode";; esac
@@ -743,7 +867,7 @@ PY
                 mogwai databases delete "--id=$dbid" >>"$LOG_FILE" 2>&1
             else
                 # Names are newly generated, prechecked and restricted to [a-z0-9_].
-                mysql -e "DROP DATABASE IF EXISTS \`$ACTUAL_DB\`; DROP USER IF EXISTS '$ACTUAL_USER'@'localhost';" >>"$LOG_FILE" 2>&1 || return 1
+                db_query -e "DROP DATABASE IF EXISTS \`$ACTUAL_DB\`; DROP USER IF EXISTS '$ACTUAL_USER'@'localhost';" >>"$LOG_FILE" 2>&1 || return 1
                 mogwai databases sync >>"$LOG_FILE" 2>&1
             fi
             ;;
@@ -752,7 +876,9 @@ PY
 
 request_ssl() {
     SSL_STATUS=skipped
-    if $NO_SSL || ! $DNS_OK || $DNS_SKIP; then return 0; fi
+    if $NO_SSL; then log_info 'SSL: пропущен по --no-ssl'; return 0; fi
+    if ! $DNS_OK || $DNS_SKIP; then log_info 'SSL: запрос не выполняется, DNS не подтверждён'; return 0; fi
+    log_info "Запрашиваю Let's Encrypt для $TARGET"
     local email="admin@$TARGET"
     case "$CONTROL_PANEL" in
         fastpanel)
@@ -765,6 +891,8 @@ request_ssl() {
     if [[ "$SSL_STATUS" == skipped ]]; then
         SSL_STATUS=failed
         log_warning "SSL не выпущен. После проверки DNS выпустите сертификат в панели. Лог: $LOG_FILE"
+    elif [[ "$SSL_STATUS" == issued ]]; then log_success "SSL выпущен для $TARGET"
+    else log_success 'Запрос SSL принят панелью; завершение выпуска проверьте в панели'
     fi
 }
 
